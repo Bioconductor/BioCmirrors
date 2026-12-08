@@ -1,12 +1,6 @@
 .MIRROR_INDEX_FILES <- c("PACKAGES", "PACKAGES.gz", "PACKAGES.rds")
 
-## Package file extension by repository type
-.PKG_EXT <- c(
-    source = "tar.gz",
-    win.binary = "zip",
-    `mac.binary.big-sur-x86_64` = "tgz",
-    `mac.binary.big-sur-arm64` = "tgz"
-)
+.MANIFEST_PREFIX <- "api/v1/manifest"
 
 #' Create or update a Bioconductor mirror from the package repositories
 #'
@@ -30,15 +24,30 @@
 #'   1. downloads the upstream `PACKAGES`, `PACKAGES.gz`, and `PACKAGES.rds`
 #'      files into a staging directory;
 #'   2. downloads only the package files that are missing locally or whose
-#'      MD5 checksum differs from the `MD5sum` field in the index (binary
-#'      indices without an `MD5sum` field are compared by file name only,
-#'      which includes the package version);
-#'   3. verifies the MD5 checksum of each new download, when available;
+#'      MD5 checksum differs from the expected one;
+#'   3. verifies the MD5 checksum of each new download;
 #'   4. installs the new index files only after all package files listed in
 #'      the index are present, so the mirror never advertises a package file
 #'      it does not have; and
 #'   5. optionally removes package files no longer listed in the index
 #'      (`prune = TRUE`).
+#'
+#'   The expected MD5 checksum comes from the `MD5sum` field of the index or,
+#'   where the index has none (as for Windows binaries), from the
+#'   Bioconductor file manifest (`<source>/api/v1/manifest/<version>/<repo>.tsv.gz`).
+#'   Files with no known checksum (e.g., versions without a manifest) are
+#'   compared by file name only, which includes the package version.
+#'
+#'   Some repository paths on Bioconductor are symbolic links listed in
+#'   `<source>/api/v1/manifest/index.json`; e.g., the devel annotation
+#'   repository `packages/<devel>/data/annotation/src/contrib` links to the
+#'   release one. The function downloads the files once, into the link
+#'   target (which may belong to another Bioconductor version), and creates
+#'   the same relative link locally. Where a link cannot be created (e.g., on
+#'   Windows without the required privilege, or because a directory already
+#'   exists at that path), the files are downloaded into the path directly. It
+#'   also creates the `packages/release` and `packages/devel` links when their
+#'   targets exist locally. Without `index.json`, no links are made.
 #'
 #'   Repeated runs are incremental and are suitable for a `cron` job, e.g.,
 #'
@@ -59,9 +68,14 @@
 #'   mirror; any of `BioCsoft`, `BioCann`, `BioCexp`, `BioCworkflows`, and
 #'   `BioCbooks`. Defaults to all of them.
 #'
-#' @param type `character()` One or more package types to mirror; any of
-#'   `source` (default), `win.binary`, `mac.binary.big-sur-x86_64`, and
-#'   `mac.binary.big-sur-arm64`.
+#' @param type `character()` One or more package types to mirror: `source`
+#'   (default), `win.binary`, `mac.binary.arm64`, or `mac.binary.x86_64`. The
+#'   macOS types resolve to the folder Bioconductor uses for the version's R:
+#'   `sonoma-arm64` (R >= 4.6) or `big-sur-arm64` (R 4.2 to 4.5) for
+#'   `arm64`, and `big-sur-x86_64` (R >= 4.3) or `bin/macosx/contrib`
+#'   (earlier) for `x86_64`. A specific folder can also be given as
+#'   `mac.binary.<folder>`, e.g., `mac.binary.big-sur-arm64`, as in
+#'   [utils::contrib.url()].
 #'
 #' @param source `character(1)` The URL of the canonical Bioconductor site from
 #'   which to mirror (default <https://bioconductor.org>).
@@ -83,6 +97,9 @@
 #'   * `repoType`: The repository, e.g., `BioCsoft`
 #'   * `type`: The package type, e.g., `source`
 #'   * `path`: The repository path relative to `destdir`
+#'   * `target`: The path the files were downloaded to; differs from `path`
+#'     when `path` is a link on Bioconductor. Rows with the same `target`
+#'     share one download, and so report the same counts
 #'   * `n_index`: The number of packages listed in the upstream index; `NA`
 #'     if the index could not be downloaded
 #'   * `n_download`: The number of package files downloaded (or, with
@@ -122,37 +139,73 @@ syncBioCmirror <- function(
         is.numeric(chunkSize), length(chunkSize) == 1L, chunkSize >= 1
     )
     repoType <- match.arg(repoType, several.ok = TRUE)
-    type <- match.arg(type, names(.PKG_EXT), several.ok = TRUE)
+    type <- unique(type)
+    valid <- grepl("^(source|win\\.binary|mac\\.binary\\.[A-Za-z0-9_.-]+)$", type)
+    if (!all(valid))
+        stop("invalid 'type': ", paste(type[!valid], collapse = ", "))
     version <- as.character(version)
     source <- sub("/+$", "", source)
+    chunkSize <- as.integer(chunkSize)
 
     rversions <- if (all(type == "source"))
         character()
     else
         .r_version_for_bioc(version)
+    links <- .bioc_symlinks(source, verbose)
+    manifests <- new.env(parent = emptyenv())
 
     grid <- expand.grid(
         version = version, repoType = repoType, type = type,
         stringsAsFactors = FALSE
     )
-    results <- lapply(seq_len(nrow(grid)), function(i) {
-        row <- grid[i, ]
-        path <- .mirror_contrib_path(
-            row$version, row$repoType, row$type, rversions[row$version]
-        )
-        if (verbose)
-            message("syncing ", path)
-        res <- .sync_contrib(
+    grid$path <- vapply(seq_len(nrow(grid)), function(i)
+        .mirror_contrib_path(
+            grid$version[i], grid$repoType[i], grid$type[i],
+            rversions[grid$version[i]]
+        ), character(1L)
+    )
+    resolved <- lapply(grid$path, function(path) {
+        res <- .resolve_links(path, links)
+        if (!.can_link(destdir, res$links))
+            res <- list(path = path, links = character())
+        res
+    })
+    grid$target <- vapply(resolved, `[[`, character(1L), "path")
+
+    sync <- function(path)
+        .sync_contrib(
             from = paste(source, path, sep = "/"),
             to = file.path(destdir, path),
-            ext = .PKG_EXT[[row$type]],
-            prune = prune,
-            dryRun = dryRun,
-            chunkSize = as.integer(chunkSize),
+            ext = .pkg_ext(path),
+            md5 = .manifest_md5(path, source, manifests),
+            prune = prune, dryRun = dryRun, chunkSize = chunkSize,
             verbose = verbose
         )
-        data.frame(row, path = path, res)
+
+    ## download each target once, then link the requested paths to it
+    done <- list()
+    results <- lapply(seq_len(nrow(grid)), function(i) {
+        path <- grid$path[i]
+        target <- grid$target[i]
+        if (is.null(done[[target]])) {
+            if (verbose)
+                message("syncing ", target)
+            done[[target]] <<- sync(target)
+        }
+        res <- done[[target]]
+        crossed <- resolved[[i]]$links
+        if (length(crossed) && !dryRun && res$updated) {
+            if (!.make_links(destdir, crossed, verbose)) {
+                if (verbose)
+                    message("syncing ", path, " (no link)")
+                grid$target[i] <<- path
+                res <- sync(path)
+            }
+        }
+        data.frame(grid[i, ], res)
     })
+    if (!dryRun)
+        .make_release_links(destdir, links, verbose)
     results <- tibble::as_tibble(do.call(rbind, results))
     invisible(results)
 }
@@ -163,16 +216,39 @@ syncBioCmirror <- function(
     repo <- repo_short_names[
         repo_short_names[["repo.name"]] == repoType, "url.name"
     ]
-    contrib <- switch(
-        type,
-        source = "src/contrib",
-        win.binary = file.path("bin/windows/contrib", rversion),
-        `mac.binary.big-sur-x86_64` =
-            file.path("bin/macosx/big-sur-x86_64/contrib", rversion),
-        `mac.binary.big-sur-arm64` =
-            file.path("bin/macosx/big-sur-arm64/contrib", rversion)
-    )
+    contrib <- if (identical(type, "source")) {
+        "src/contrib"
+    } else if (identical(type, "win.binary")) {
+        paste("bin/windows/contrib", rversion, sep = "/")
+    } else {
+        folder <- .mac_folder(sub("^mac\\.binary\\.", "", type), rversion)
+        paste("bin/macosx", folder, rversion, sep = "/")
+    }
     paste("packages", version, repo, contrib, sep = "/")
+}
+
+## The bin/macosx sub-folder, up to the R version, for an architecture
+## ('arm64' or 'x86_64') or an explicit folder name, e.g., 'big-sur-arm64'
+.mac_folder <- function(arch, rversion) {
+    rversion <- package_version(rversion)
+    switch(
+        arch,
+        arm64 =
+            if (rversion >= "4.6") "sonoma-arm64/contrib"
+            else if (rversion >= "4.2") "big-sur-arm64/contrib"
+            else stop("no arm64 macOS binaries for R ", rversion),
+        x86_64 =
+            if (rversion >= "4.3") "big-sur-x86_64/contrib"
+            else "contrib",
+        paste(arch, "contrib", sep = "/")
+    )
+}
+
+## Package file extension for a 'contrib' path
+.pkg_ext <- function(path) {
+    if (grepl("/bin/windows/", path)) "zip"
+    else if (grepl("/bin/macosx/", path)) "tgz"
+    else "tar.gz"
 }
 
 ## R version(s) used to build binaries for the Bioconductor version(s).
@@ -193,7 +269,9 @@ syncBioCmirror <- function(
 }
 
 ## Synchronize one 'contrib' directory from its upstream URL
-.sync_contrib <- function(from, to, ext, prune, dryRun, chunkSize, verbose) {
+.sync_contrib <- function(
+    from, to, ext, md5 = character(), prune, dryRun, chunkSize, verbose
+) {
     result <- data.frame(
         n_index = NA_integer_, n_download = 0L, n_failed = 0L,
         n_removed = 0L, updated = FALSE
@@ -219,7 +297,8 @@ syncBioCmirror <- function(
         paste0(db[, "Package"], "_", db[, "Version"], ".", ext)
     else
         character()
-    md5 <- db[, "MD5sum"]
+    ## prefer the index checksum; fall back to the manifest's
+    md5 <- ifelse(is.na(db[, "MD5sum"]), md5[files], db[, "MD5sum"])
     names(md5) <- files
     result$n_index <- length(files)
 
@@ -302,4 +381,155 @@ syncBioCmirror <- function(
     ok <- file.exists(destfile)
     names(ok) <- basename(destfile)
     ok
+}
+
+## Normalize '.' and '..' in a relative path without touching the filesystem
+.normpath <- function(path) {
+    out <- character()
+    for (part in strsplit(path, "/", fixed = TRUE)[[1L]]) {
+        if (part %in% c("", "."))
+            next
+        if (part == ".." && length(out) && out[length(out)] != "..")
+            out <- out[-length(out)]
+        else
+            out <- c(out, part)
+    }
+    paste(out, collapse = "/")
+}
+
+## Symbolic links under packages/ on the Bioconductor site, as a named
+## character vector of relative targets (e.g., '../../3.24/...') named by
+## link path; empty when index.json is unavailable
+.bioc_symlinks <- function(source, verbose) {
+    none <- character()
+    file <- tempfile(fileext = ".json")
+    on.exit(unlink(file))
+    ok <- .download(paste(source, .MANIFEST_PREFIX, "index.json", sep = "/"), file)
+    if (!ok)  {
+        if (verbose)
+            message("no ", .MANIFEST_PREFIX, "/index.json; not creating links")
+        return(none)
+    }
+    links <- unlist(jsonlite::fromJSON(file)[["symlinks"]])
+    if (is.null(links))
+        return(none)
+    links <- links[startsWith(names(links), "packages/")]
+    links <- sub("/+$", "", links)
+    keys <- names(links)
+    resolved <- vapply(
+        paste(dirname(keys), links, sep = "/"), .normpath, character(1L),
+        USE.NAMES = FALSE
+    )
+    ## index.json decides which local paths get links: accept only plain
+    ## relative links whose targets stay inside packages/
+    safe <- grepl("^packages/[A-Za-z0-9._/-]+$", keys) &
+        !grepl("(^|/)\\.\\.(/|$)", keys) &
+        grepl("^[A-Za-z0-9._/-]+$", links) &
+        startsWith(resolved, "packages/")
+    if (!all(safe))
+        warning(
+            "ignoring unsafe links in index.json: ",
+            paste(keys[!safe], collapse = ", "), call. = FALSE
+        )
+    links[safe]
+}
+
+## Follow the links in 'path'; returns the real path and the links crossed
+.resolve_links <- function(path, links) {
+    crossed <- character()
+    for (i in seq_len(20L)) {
+        parts <- strsplit(path, "/", fixed = TRUE)[[1L]]
+        prefixes <- vapply(
+            rev(seq_along(parts)),
+            function(j) paste(parts[seq_len(j)], collapse = "/"),
+            character(1L)
+        )
+        hit <- prefixes[prefixes %in% names(links)][1L]
+        if (is.na(hit))
+            return(list(path = path, links = crossed))
+        crossed[hit] <- links[[hit]]
+        rest <- substring(path, nchar(hit) + 1L)
+        path <- paste0(
+            .normpath(paste(dirname(hit), links[[hit]], sep = "/")), rest
+        )
+    }
+    stop("too many links resolving ", path)
+}
+
+## Whether 'links' can be created under 'destdir': FALSE, with a warning,
+## when a file or directory that is not a link is already in the way
+.can_link <- function(destdir, links) {
+    paths <- file.path(destdir, names(links))
+    blocked <- file.exists(paths) & !nzchar(Sys.readlink(paths))
+    if (any(blocked))
+        warning(
+            paste(paths[blocked], collapse = ", "),
+            " exists and is not a link; mirroring it directly. Remove it to ",
+            "link it to ", paste(links[blocked], collapse = ", "),
+            call. = FALSE
+        )
+    !any(blocked)
+}
+
+## Create 'links' (targets named by link path) under 'destdir'; returns
+## FALSE if any could not be created
+.make_links <- function(destdir, links, verbose) {
+    for (key in names(links)) {
+        link <- file.path(destdir, key)
+        target <- links[[key]]
+        current <- Sys.readlink(link)
+        if (identical(current, target))
+            next
+        if (nzchar(current))
+            unlink(link)
+        dir.create(dirname(link), recursive = TRUE, showWarnings = FALSE)
+        if (!suppressWarnings(file.symlink(target, link))) {
+            warning("could not link ", link, " to ", target, call. = FALSE)
+            return(FALSE)
+        }
+        if (verbose)
+            message("  linked ", key, " -> ", target)
+    }
+    TRUE
+}
+
+## Create packages/release and packages/devel when their targets exist
+.make_release_links <- function(destdir, links, verbose) {
+    keys <- intersect(c("packages/release", "packages/devel"), names(links))
+    keys <- keys[dir.exists(file.path(destdir, "packages", links[keys]))]
+    if (length(keys))
+        suppressWarnings(.make_links(destdir, links[keys], verbose))
+    invisible(NULL)
+}
+
+## MD5 checksums from the Bioconductor file manifest for the files in a
+## 'contrib' path, named by file name; cached by manifest in 'cache'
+.manifest_md5 <- function(path, source, cache) {
+    pattern <- "^packages/([0-9.]+)/(.+)/(src|bin)/.*$"
+    if (!grepl(pattern, path))
+        return(character())
+    name <- paste0(
+        sub(pattern, "\\1", path), "/",
+        gsub("/", "-", sub(pattern, "\\2", path)), ".tsv.gz"
+    )
+    if (is.null(cache[[name]])) {
+        file <- tempfile(fileext = ".tsv.gz")
+        on.exit(unlink(file))
+        ok <- .download(
+            paste(source, .MANIFEST_PREFIX, name, sep = "/"), file
+        )
+        cache[[name]] <- if (ok)
+            utils::read.delim(
+                file, header = FALSE, quote = "", comment.char = "",
+                col.names = c("path", "size", "md5"),
+                colClasses = "character"
+            )
+        else
+            data.frame(path = character(), size = character(), md5 = character())
+    }
+    manifest <- cache[[name]]
+    keep <- dirname(manifest[["path"]]) == path
+    md5 <- manifest[["md5"]][keep]
+    names(md5) <- basename(manifest[["path"]][keep])
+    md5
 }

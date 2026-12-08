@@ -27,9 +27,14 @@ versions to mirror, e.g., \code{c("3.22", "3.23")}.}
 mirror; any of \code{BioCsoft}, \code{BioCann}, \code{BioCexp}, \code{BioCworkflows}, and
 \code{BioCbooks}. Defaults to all of them.}
 
-\item{type}{\code{character()} One or more package types to mirror; any of
-\code{source} (default), \code{win.binary}, \code{mac.binary.big-sur-x86_64}, and
-\code{mac.binary.big-sur-arm64}.}
+\item{type}{\code{character()} One or more package types to mirror: \code{source}
+(default), \code{win.binary}, \code{mac.binary.arm64}, or \code{mac.binary.x86_64}. The
+macOS types resolve to the folder Bioconductor uses for the version's R:
+\code{sonoma-arm64} (R >= 4.6) or \code{big-sur-arm64} (R 4.2 to 4.5) for
+\code{arm64}, and \code{big-sur-x86_64} (R >= 4.3) or \code{bin/macosx/contrib}
+(earlier) for \code{x86_64}. A specific folder can also be given as
+\verb{mac.binary.<folder>}, e.g., \code{mac.binary.big-sur-arm64}, as in
+\code{\link[utils:contrib.url]{utils::contrib.url()}}.}
 
 \item{source}{\code{character(1)} The URL of the canonical Bioconductor site from
 which to mirror (default \url{https://bioconductor.org}).}
@@ -53,6 +58,9 @@ type, and columns:
 \item \code{repoType}: The repository, e.g., \code{BioCsoft}
 \item \code{type}: The package type, e.g., \code{source}
 \item \code{path}: The repository path relative to \code{destdir}
+\item \code{target}: The path the files were downloaded to; differs from \code{path}
+when \code{path} is a link on Bioconductor. Rows with the same \code{target}
+share one download, and so report the same counts
 \item \code{n_index}: The number of packages listed in the upstream index; \code{NA}
 if the index could not be downloaded
 \item \code{n_download}: The number of package files downloaded (or, with
@@ -85,16 +93,31 @@ For each repository and package type, the function:
 \item downloads the upstream \code{PACKAGES}, \code{PACKAGES.gz}, and \code{PACKAGES.rds}
 files into a staging directory;
 \item downloads only the package files that are missing locally or whose
-MD5 checksum differs from the \code{MD5sum} field in the index (binary
-indices without an \code{MD5sum} field are compared by file name only,
-which includes the package version);
-\item verifies the MD5 checksum of each new download, when available;
+MD5 checksum differs from the expected one;
+\item verifies the MD5 checksum of each new download;
 \item installs the new index files only after all package files listed in
 the index are present, so the mirror never advertises a package file
 it does not have; and
 \item optionally removes package files no longer listed in the index
 (\code{prune = TRUE}).
 }
+
+The expected MD5 checksum comes from the \code{MD5sum} field of the index or,
+where the index has none (as for Windows binaries), from the
+Bioconductor file manifest (\verb{<source>/api/v1/manifest/<version>/<repo>.tsv.gz}).
+Files with no known checksum (e.g., versions without a manifest) are
+compared by file name only, which includes the package version.
+
+Some repository paths on Bioconductor are symbolic links listed in
+\verb{<source>/api/v1/manifest/index.json}; e.g., the devel annotation
+repository \verb{packages/<devel>/data/annotation/src/contrib} links to the
+release one. The function downloads the files once, into the link
+target (which may belong to another Bioconductor version), and creates
+the same relative link locally. Where a link cannot be created (e.g., on
+Windows without the required privilege, or because a directory already
+exists at that path), the files are downloaded into the path directly. It
+also creates the \code{packages/release} and \code{packages/devel} links when their
+targets exist locally. Without \code{index.json}, no links are made.
 
 Repeated runs are incremental and are suitable for a \code{cron} job, e.g.,
 
