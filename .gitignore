@@ -49,3 +49,7 @@ po/*~
 # RStudio Connect folder
 rsconnect/
 .Rproj.user
+
+# README knit side effects (README.md is rendered to the root)
+inst/scripts/README.md
+inst/scripts/README.html
