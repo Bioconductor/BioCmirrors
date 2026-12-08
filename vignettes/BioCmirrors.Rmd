@@ -107,8 +107,9 @@ stats <- BioCmirrorStats(mirror = de_mirror)
 stats
 ```
 
-As shown, the packages on the mirror are up-to-date, and there are no
-missing packages. 
+The summary lists any Bioconductor packages that are missing from the mirror
+or that have a newer version on Bioconductor. A mirror that synchronizes
+regularly may still lag by a few packages between updates.
 
 ## Creating a mirror
 
@@ -135,6 +136,30 @@ syncBioCmirror(
 Repeated runs are incremental, so the function can be scheduled, e.g., with
 `cron`. Once the directory is served, check it with `checkBioCmirror()` and
 `BioCmirrorStats()`.
+
+### Comparison with `mirror-sync`
+
+The [bioc-mirror-index](https://github.com/LiNk-NY/bioc-mirror-index)
+repository's `bin/mirror-sync` script also mirrors Bioconductor, but copies
+every file listed in the Bioconductor file manifest with `rclone`.
+`syncBioCmirror()` suits a mirror that R installs from, run where only R is
+available. `mirror-sync` suits a copy of the full package tree, e.g., for
+indexing package code.
+
+| | `mirror-sync` (bash + rclone) | `syncBioCmirror()` (R) |
+|---|---|---|
+| File list from | The file manifest (`api/v1/manifest/<v>/<repo>.tsv.gz`) | Each repository's `PACKAGES` index |
+| What it copies | Everything under `packages/<v>/<repo>` (Archive, vignettes, `VIEWS`, ...), filtered with `INCLUDE`/`EXCLUDE` | Package files and `PACKAGES*` only |
+| Versions | Release and devel from `index.json`, plus `EXTRA_VERSIONS` | Any versions given |
+| Versions without a manifest (e.g., 3.22) | Not supported | Supported; files without a checksum are compared by name |
+| File checks | Size and modification time | MD5 from `PACKAGES`, else from the manifest |
+| Links in `index.json` | Recreates all links for release and devel | Follows links on the synced paths (downloading once into the target) and links `release` and `devel` |
+| macOS binaries | As listed in the manifest | `mac.binary.arm64` / `mac.binary.x86_64` resolve to the folder for the version's R |
+| Obsolete files | Never deleted | Deleted when no longer in the index (`prune = TRUE`) |
+| Index update | Copied with the other files | Installed only after every file it lists is present |
+| Overlapping runs, run record | Lock file; `.mirror-sync/last-sync` | Neither |
+| Requires | `bash`, `curl`, `jq`, `rclone` | R, `BiocManager`, `jsonlite` |
+| Downloads | Parallel `rclone` transfers | 20 concurrent downloads (`chunkSize`) |
 
 # Session Info
 
