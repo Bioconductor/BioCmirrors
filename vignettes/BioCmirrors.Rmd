@@ -110,6 +110,32 @@ stats
 As shown, the packages on the mirror are up-to-date, and there are no
 missing packages. 
 
+## Creating a mirror
+
+Bioconductor package files are served from cloud storage, which does not
+offer an `rsync` endpoint. Instead, `syncBioCmirror()` builds and refreshes a
+local mirror from the package repositories themselves: it reads each
+repository's `PACKAGES` index, downloads only new or changed package files
+(verified against the index `MD5sum`), and then installs the index. The local
+directory uses the same layout as <https://bioconductor.org>, so serving it
+over HTTP(S) gives a valid `BioC_mirror`.
+
+```{r, eval=FALSE}
+## preview a first sync of the software repository
+syncBioCmirror("/srv/bioconductor", repoType = "BioCsoft", dryRun = TRUE)
+## mirror source and Windows binary packages for two Bioconductor versions
+syncBioCmirror(
+    "/srv/bioconductor",
+    version = c("3.22", "3.23"),
+    repoType = c("BioCsoft", "BioCworkflows", "BioCbooks"),
+    type = c("source", "win.binary")
+)
+```
+
+Repeated runs are incremental, so the function can be scheduled, e.g., with
+`cron`. Once the directory is served, check it with `checkBioCmirror()` and
+`BioCmirrorStats()`.
+
 # Session Info
 
 <details> <summary> Click to expand </summary>

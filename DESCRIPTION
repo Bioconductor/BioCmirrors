@@ -16,6 +16,7 @@ Imports:
   httr,
   RCurl,
   tibble,
+  tools,
   utils
 Suggests:
   BiocStyle,
@@ -27,4 +28,4 @@ VignetteBuilder: knitr
 License: Artistic-2.0
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
-RoxygenNote: 7.3.2
+Config/roxygen2/version: 8.1.1

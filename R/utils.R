@@ -9,7 +9,7 @@ repo_short_names <- data.frame(
         "bioc", "experiment", "workflows", "annotation", NA_character_
     ),
     url.name = c(
-        "bioc", "data/experiment", "workflows", "data/annotation", NA_character_
+        "bioc", "data/experiment", "workflows", "data/annotation", "books"
     ),
     repo.name = c(
         "BioCsoft", "BioCexp", "BioCworkflows", "BioCann", "BioCbooks"
