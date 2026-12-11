@@ -175,8 +175,8 @@ package tree, e.g., for indexing package code.
 | Obsolete files | Never deleted | Deleted when no longer in the index (`prune = TRUE`) |
 | Index update | Copied with the other files | Installed only after every file it lists is present |
 | Overlapping runs, run record | Lock file; `.mirror-sync/last-sync` | Neither |
-| Requires | `bash`, `curl`, `jq`, `rclone` | R, `BiocManager`, `jsonlite` |
-| Downloads | Parallel `rclone` transfers | 20 concurrent downloads (`chunkSize`) |
+| Requires | `bash`, `curl`, `jq`, `rclone` | R, `BiocManager`, `curl`, `jsonlite` |
+| Downloads | Parallel `rclone` transfers | Concurrent `curl::multi_download()` transfers; interrupted downloads resume |
 
 # Session Info
 

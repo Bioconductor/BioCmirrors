@@ -32,6 +32,15 @@
 #'   5. optionally removes package files no longer listed in the index
 #'      (`prune = TRUE`).
 #'
+#'   Package files are downloaded concurrently with
+#'   [curl::multi_download()], which keeps a pool of transfers busy (curl
+#'   allows up to 6 connections per host, each multiplexing up to 10 HTTP/2
+#'   streams) rather than waiting for one batch to finish before starting
+#'   the next. Each file is written to a hidden `.<file>.part` file and moved
+#'   into place once its checksum is verified. A transfer that fails part-way
+#'   leaves its `.part` file behind, and the next run resumes it rather than
+#'   starting over; `.part` files for files no longer needed are removed.
+#'
 #'   The expected MD5 checksum comes from the `MD5sum` field of the index or,
 #'   where the index has none (as for Windows binaries), from the
 #'   Bioconductor file manifest (`<source>/api/v1/manifest/<version>/<repo>.tsv.gz`).
@@ -86,9 +95,6 @@
 #' @param dryRun `logical(1)` If `TRUE`, report what would be downloaded and
 #'   removed without changing `destdir` (default `FALSE`).
 #'
-#' @param chunkSize `integer(1)` The number of package files to download
-#'   concurrently (default `20L`).
-#'
 #' @param verbose `logical(1)` Whether to report progress (default `TRUE`).
 #'
 #' @returns A `tibble`, invisibly, with one row per repository and package
@@ -128,15 +134,13 @@ syncBioCmirror <- function(
     source = "https://bioconductor.org",
     prune = TRUE,
     dryRun = FALSE,
-    chunkSize = 20L,
     verbose = TRUE
 ) {
     stopifnot(
         is.character(destdir), length(destdir) == 1L, !is.na(destdir),
         is.character(source), length(source) == 1L,
         is.logical(prune), length(prune) == 1L, !is.na(prune),
-        is.logical(dryRun), length(dryRun) == 1L, !is.na(dryRun),
-        is.numeric(chunkSize), length(chunkSize) == 1L, chunkSize >= 1
+        is.logical(dryRun), length(dryRun) == 1L, !is.na(dryRun)
     )
     repoType <- match.arg(repoType, several.ok = TRUE)
     type <- unique(type)
@@ -145,7 +149,6 @@ syncBioCmirror <- function(
         stop("invalid 'type': ", paste(type[!valid], collapse = ", "))
     version <- as.character(version)
     source <- sub("/+$", "", source)
-    chunkSize <- as.integer(chunkSize)
 
     rversions <- if (all(type == "source"))
         character()
@@ -178,8 +181,7 @@ syncBioCmirror <- function(
             to = file.path(destdir, path),
             ext = .pkg_ext(path),
             md5 = .manifest_md5(path, source, manifests),
-            prune = prune, dryRun = dryRun, chunkSize = chunkSize,
-            verbose = verbose
+            prune = prune, dryRun = dryRun, verbose = verbose
         )
 
     ## download each target once, then link the requested paths to it
@@ -270,7 +272,7 @@ syncBioCmirror <- function(
 
 ## Synchronize one 'contrib' directory from its upstream URL
 .sync_contrib <- function(
-    from, to, ext, md5 = character(), prune, dryRun, chunkSize, verbose
+    from, to, ext, md5 = character(), prune, dryRun, verbose
 ) {
     result <- data.frame(
         n_index = NA_integer_, n_download = 0L, n_failed = 0L,
@@ -327,20 +329,26 @@ syncBioCmirror <- function(
         return(result)
     }
 
-    ## 3. download into place via temporary names; verify checksums
+    ## 3. download into place via temporary names, resuming partial
+    ##    downloads left by an earlier run; verify checksums
     dir.create(to, recursive = TRUE, showWarnings = FALSE)
-    chunks <- split(todo, ceiling(seq_along(todo) / chunkSize))
-    failed <- character()
-    for (chunk in chunks) {
-        part <- file.path(to, paste0(".", chunk, ".part"))
-        ok <- .download(paste(from, chunk, sep = "/"), part)
-        verify <- ok & !is.na(md5[chunk])
-        if (any(verify))
-            ok[verify] <- unname(tools::md5sum(part[verify])) == md5[chunk][verify]
-        file.rename(part[ok], file.path(to, chunk[ok]))
-        unlink(part[!ok])
-        failed <- c(failed, chunk[!ok])
+    part <- file.path(to, paste0(".", todo, ".part"))
+    leftover <- list.files(
+        to, pattern = "^\\..*\\.part$", all.files = TRUE, full.names = TRUE
+    )
+    unlink(setdiff(leftover, part))
+    ok <- .download(
+        paste(from, todo, sep = "/"), part, resume = TRUE,
+        progress = verbose && interactive()
+    )
+    verify <- ok & !is.na(md5[todo])
+    if (any(verify)) {
+        good <- unname(tools::md5sum(part[verify])) == md5[todo][verify]
+        unlink(part[verify][!good])
+        ok[verify] <- good
     }
+    file.rename(part[ok], file.path(to, todo[ok]))
+    failed <- todo[!ok]
     result$n_failed <- length(failed)
     if (length(failed)) {
         warning(
@@ -365,21 +373,32 @@ syncBioCmirror <- function(
     result
 }
 
-## Download 'url' to 'destfile' concurrently with libcurl; returns a logical
-## vector, named by basename(destfile), of successful downloads. libcurl
-## reports only an overall status for vectorized downloads, but it does not
-## create the destination file of a failed download, so success is judged by
-## the presence of each file.
-.download <- function(url, destfile) {
-    unlink(destfile)
-    tryCatch(
-        suppressWarnings(utils::download.file(
-            url, destfile, method = "libcurl", mode = "wb", quiet = TRUE
-        )),
-        error = function(e) NULL
-    )
-    ok <- file.exists(destfile)
+## Download 'url' to 'destfile' concurrently with curl::multi_download();
+## returns a logical vector, named by basename(destfile), of successful
+## downloads. A download succeeds when the transfer completes with a non-error
+## status (HTTP status 0, as for file:// URLs, or below 400). With 'resume =
+## TRUE' an existing 'destfile' is continued from its end. The file of a
+## failed transfer that made progress is kept, so a later call can resume it;
+## any other failed download's file is removed, since it may hold an error
+## page or have been written by a server that ignored the range request.
+.download <- function(url, destfile, resume = FALSE, progress = FALSE) {
+    ok <- logical(length(destfile))
     names(ok) <- basename(destfile)
+    if (!length(url))
+        return(ok)
+    if (!resume)
+        unlink(destfile)
+    res <- curl::multi_download(
+        url, destfile, resume = resume, progress = progress
+    )
+    if (anyNA(res[["success"]]))
+        stop("download interrupted", call. = FALSE)
+    http_ok <- res[["status_code"]] < 400
+    ok[] <- res[["success"]] & http_ok
+    size <- file.size(destfile)
+    resumable <- !res[["success"]] & !is.na(size) &
+        size > res[["resumefrom"]]
+    unlink(destfile[!ok & !resumable])
     ok
 }
 

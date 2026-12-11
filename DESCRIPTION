@@ -13,6 +13,7 @@ Depends:
   R (>= 4.1.0)
 Imports:
   BiocManager,
+  curl (>= 5.0.0),
   httr,
   jsonlite,
   RCurl,

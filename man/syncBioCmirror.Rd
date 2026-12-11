@@ -12,7 +12,6 @@ syncBioCmirror(
   source = "https://bioconductor.org",
   prune = TRUE,
   dryRun = FALSE,
-  chunkSize = 20L,
   verbose = TRUE
 )
 }
@@ -44,9 +43,6 @@ longer listed in the upstream index (default \code{TRUE}).}
 
 \item{dryRun}{\code{logical(1)} If \code{TRUE}, report what would be downloaded and
 removed without changing \code{destdir} (default \code{FALSE}).}
-
-\item{chunkSize}{\code{integer(1)} The number of package files to download
-concurrently (default \code{20L}).}
 
 \item{verbose}{\code{logical(1)} Whether to report progress (default \code{TRUE}).}
 }
@@ -101,6 +97,15 @@ it does not have; and
 \item optionally removes package files no longer listed in the index
 (\code{prune = TRUE}).
 }
+
+Package files are downloaded concurrently with
+\code{\link[curl:multi_download]{curl::multi_download()}}, which keeps a pool of transfers busy (curl
+allows up to 6 connections per host, each multiplexing up to 10 HTTP/2
+streams) rather than waiting for one batch to finish before starting
+the next. Each file is written to a hidden \verb{.<file>.part} file and moved
+into place once its checksum is verified. A transfer that fails part-way
+leaves its \code{.part} file behind, and the next run resumes it rather than
+starting over; \code{.part} files for files no longer needed are removed.
 
 The expected MD5 checksum comes from the \code{MD5sum} field of the index or,
 where the index has none (as for Windows binaries), from the
